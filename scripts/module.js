@@ -18,7 +18,13 @@ import { initMonksTokenBarIntegration, isSpellcaster } from "./integrations/monk
 import { ScreenEffects } from "./ui/screen-effects.js";
 
 const MODULE_ID = "malha-arcana";
-const PURGE_NAMES = ["Ação: Purgar a Malha", "Purgar a Malha"];
+const PURGE_NAMES = [
+  "Ação: Purgar a Malha",
+  "Purgar a Malha",
+  "Action: Purge the Weave",
+  "Purge the Weave",
+];
+const PURGE_ITEM_ID = "malhaPurgeFeat01";
 const PURGE_ACTIVITY_ID = "malhaPurgar00001";
 
 /** Ataques de magia aguardando a rolagem de ataque. Chave: `${actor.id}.${item.id}` */
@@ -30,8 +36,12 @@ const pendingOverchannels = new Map();
 /** Magias cujo teste de Sobrecarga teve sucesso e aguardam rolagem de dano maximizada */
 const activeOverchannels = new Set();
 
+/** Atores que já estão verificando/criando o feat de Purga (evita race condition) */
+const _purgeFeatLocks = new Set();
+
 const _pendingKey = (actor, item) => `${actor.id}.${item.id}`;
-const _isPurgeItem = (item) => PURGE_NAMES.includes(item?.name);
+const _isPurgeItem = (item) =>
+  item?.flags?.[MODULE_ID]?.isPurgeFeat === true || PURGE_NAMES.includes(item?.name);
 const _appliesTo = (actor) =>
   actor.type === "character" || game.settings.get(MODULE_ID, "applyToNPCs");
 
@@ -66,6 +76,9 @@ Hooks.once("ready", async function () {
 
   // Rotina de limpeza: remove pasta e atores de teste legados caso existam no mundo
   await _cleanupTestCharacters();
+
+  // Remove cópias duplicadas legadas da característica "Ação: Purgar a Malha"
+  await _deduplicateWorldPurgeFeats();
 
   // Boas-vindas na primeira inicialização (estilo Dice So Nice)
   if (game.user.isGM) {
@@ -212,10 +225,125 @@ function _disableSlotConsumption(usageConfig, activity) {
   }
 }
 
+/**
+ * Retorna o maior círculo de magia (0 a 9) desbloqueado pelo ator
+ * com base em system.spells (incluindo Pact Magic) e fallback pelas classes.
+ * @param {Actor} actor
+ * @returns {number}
+ */
+function _getMaxUnlockedSpellLevel(actor) {
+  if (!actor) return 0;
+
+  let maxLevel = 0;
+  const spells = actor.system?.spells || {};
+
+  // 1. Espaços de magia padrão (1º a 9º círculo) calculados pelo sistema dnd5e
+  for (let lvl = 1; lvl <= 9; lvl++) {
+    const slot = spells[`spell${lvl}`];
+    if ((slot?.max ?? 0) > 0) {
+      maxLevel = Math.max(maxLevel, lvl);
+    }
+  }
+
+  // 2. Magia de Pacto (Bruxo / Warlock)
+  if ((spells.pact?.max ?? 0) > 0 && (spells.pact?.level ?? 0) > 0) {
+    maxLevel = Math.max(maxLevel, spells.pact.level);
+  }
+
+  // 3. Fallback pela progressão das classes (caso system.spells não esteja populado)
+  if (maxLevel === 0 && actor.classes) {
+    let casterLevel = 0;
+    let pactLevel = 0;
+
+    for (const cls of Object.values(actor.classes)) {
+      const levels = cls.system?.levels ?? 0;
+      const prog = cls.system?.spellcasting?.progression;
+      if (!prog || prog === "none" || levels <= 0) continue;
+
+      if (prog === "full") casterLevel += levels;
+      else if (prog === "artificer") casterLevel += Math.ceil(levels / 2);
+      else if (prog === "half") casterLevel += Math.floor(levels / 2);
+      else if (prog === "third") casterLevel += Math.floor(levels / 3);
+      else if (prog === "pact") pactLevel += levels;
+    }
+
+    if (casterLevel > 0) {
+      maxLevel = Math.max(maxLevel, Math.min(9, Math.ceil(casterLevel / 2)));
+    }
+    if (pactLevel > 0) {
+      maxLevel = Math.max(maxLevel, Math.min(5, Math.ceil(pactLevel / 2)));
+    }
+  }
+
+  return maxLevel;
+}
+
+/**
+ * Retorna o maior círculo permitido para o ator conjurar uma magia específica.
+ * Respeita magias inatas/à vontade (ex: raciais, Arcano Místico) no nível base sem liberar upcast acima da classe.
+ * @param {Actor} actor
+ * @param {Item} item
+ * @returns {number}
+ */
+function _getMaxAllowedSpellLevel(actor, item) {
+  const baseLevel = item?.system?.level ?? 1;
+  const maxUnlocked = _getMaxUnlockedSpellLevel(actor);
+
+  const mode = item?.system?.method ?? item?.system?.preparation?.mode ?? "spell";
+  const isInnate = mode === "innate" || mode === "atwill";
+  const hasItemUsesOnly = maxUnlocked === 0 && (item?.system?.uses?.max ?? 0) > 0;
+
+  if (isInnate || hasItemUsesOnly) {
+    return Math.max(baseLevel, maxUnlocked);
+  }
+  if (actor?.type === "npc" && maxUnlocked === 0) {
+    return baseLevel;
+  }
+  return maxUnlocked;
+}
+
+/**
+ * Exibe notificação amigável quando a conjuração é bloqueada por nível de classe.
+ */
+function _notifySpellLevelBlocked(actor, item, attemptedLevel, maxAllowed) {
+  if (maxAllowed <= 0) {
+    ui.notifications.warn(game.i18n.format("malha-arcana.dialog.noLevelUnlocked", {
+      name: actor.name,
+      spell: item.name,
+      level: attemptedLevel,
+    }));
+  } else {
+    ui.notifications.warn(game.i18n.format("malha-arcana.dialog.levelBlocked", {
+      name: actor.name,
+      level: attemptedLevel,
+      max: maxAllowed,
+    }));
+  }
+}
+
 Hooks.on("dnd5e.preActivityConsumption", (activity, usageConfig) => {
-  if (_bypassSlots(activity?.item, activity?.item?.actor)) {
+  const item = activity?.item;
+  const actor = item?.actor;
+  if (
+    actor
+    && item?.type === "spell"
+    && (item.system?.level ?? 0) > 0
+    && _appliesTo(actor)
+    && game.settings.get(MODULE_ID, "restrictSpellLevelByClass")
+  ) {
+    const baseLevel = item.system?.level ?? 1;
+    const castLevel = Math.max(baseLevel, _resolveCastLevel(actor, usageConfig, baseLevel));
+    const maxAllowed = _getMaxAllowedSpellLevel(actor, item);
+    if (castLevel > maxAllowed) {
+      _notifySpellLevelBlocked(actor, item, castLevel, maxAllowed);
+      return false;
+    }
+  }
+
+  if (_bypassSlots(item, actor)) {
     _disableSlotConsumption(usageConfig, activity);
   }
+  return true;
 });
 
 Hooks.on("dnd5e.preUseActivity", (activity, usageConfig) => {
@@ -227,6 +355,27 @@ Hooks.on("dnd5e.preUseActivity", (activity, usageConfig) => {
   if (_isPurgeItem(item)) {
     _purge(actor);
     return false; // blocks default execution
+  }
+
+  // Bloqueio por nível máximo desbloqueado pela classe
+  if (
+    item?.type === "spell"
+    && (item.system?.level ?? 0) > 0
+    && _appliesTo(actor)
+    && game.settings.get(MODULE_ID, "restrictSpellLevelByClass")
+  ) {
+    const baseLevel = item.system?.level ?? 1;
+    const maxAllowed = _getMaxAllowedSpellLevel(actor, item);
+    if (baseLevel > maxAllowed) {
+      _notifySpellLevelBlocked(actor, item, baseLevel, maxAllowed);
+      return false;
+    }
+    if (usageConfig?.spell?.slot) {
+      const requestedLevel = _resolveCastLevel(actor, usageConfig, baseLevel);
+      if (requestedLevel > maxAllowed) {
+        usageConfig.spell.slot = `spell${baseLevel}`;
+      }
+    }
   }
 
   // Sem espaços de magia: desativa consumo de slot e ajusta chave padrão de nível
@@ -527,33 +676,69 @@ Hooks.on("renderNPCActorSheet", _injectMalhaActorSheet);
 // Auto-add Purge Feat para conjuradores (classes, subclasses, raças, talentos e magias)
 // ─────────────────────────────────────────────────────────────────
 async function _ensurePurgeFeat(actor) {
-  if (!actor || !isSpellcaster(actor)) return;
-  const hasFeat = actor.items.some((i) => i.type === "feat" && _isPurgeItem(i));
-  if (hasFeat) return;
+  if (!actor || !actor.isOwner || !_appliesTo(actor) || !isSpellcaster(actor)) return;
 
-  await Item.create({
-    name: PURGE_NAMES[0],
-    type: "feat",
-    img: "icons/magic/light/explosion-star-glow-silhouette.webp",
-    system: {
-      description: { value: game.i18n.localize("malha-arcana.purge.description") },
-      activities: {
-        [PURGE_ACTIVITY_ID]: {
-          _id: PURGE_ACTIVITY_ID,
-          type: "utility",
-          activation: { type: "action", value: 1 },
+  const lockKey = actor.uuid || actor.id;
+  if (!lockKey || _purgeFeatLocks.has(lockKey)) return;
+  _purgeFeatLocks.add(lockKey);
+
+  try {
+    const existingFeats = actor.items.filter((i) => i.type === "feat" && _isPurgeItem(i));
+    if (existingFeats.length > 1) {
+      const duplicateIds = existingFeats.slice(1).map((i) => i.id);
+      await actor.deleteEmbeddedDocuments("Item", duplicateIds);
+      return;
+    }
+    if (existingFeats.length === 1) return;
+
+    const localizedName = game.i18n.localize("malha-arcana.purge.name");
+    const featName = localizedName && localizedName !== "malha-arcana.purge.name"
+      ? localizedName
+      : PURGE_NAMES[0];
+
+    const itemData = {
+      _id: PURGE_ITEM_ID,
+      name: featName,
+      type: "feat",
+      img: "icons/magic/light/explosion-star-glow-silhouette.webp",
+      flags: {
+        [MODULE_ID]: { isPurgeFeat: true },
+      },
+      system: {
+        description: { value: game.i18n.localize("malha-arcana.purge.description") },
+        activities: {
+          [PURGE_ACTIVITY_ID]: {
+            _id: PURGE_ACTIVITY_ID,
+            type: "utility",
+            activation: { type: "action", value: 1 },
+          },
         },
       },
-    },
-  }, { parent: actor });
-  ui.notifications.info(game.i18n.format("malha-arcana.sheet.autoAddNotification", { name: actor.name }));
+    };
+
+    const created = await Item.create(itemData, { parent: actor, keepId: true });
+    if (created) {
+      ui.notifications.info(game.i18n.format("malha-arcana.sheet.autoAddNotification", { name: actor.name }));
+    }
+  } catch (err) {
+    // Se outro cliente criou o mesmo _id simultaneamente, ignora silenciosamente
+    const alreadyExists = actor.items.some((i) => i.type === "feat" && _isPurgeItem(i));
+    if (!alreadyExists) {
+      console.warn(`${MODULE_ID} | Falha ao adicionar característica de Purga em ${actor.name}:`, err);
+    }
+  } finally {
+    _purgeFeatLocks.delete(lockKey);
+  }
 }
 
 Hooks.on("createItem", async (item, options, userId) => {
   if (game.user.id !== userId) return;
   if (!item.parent || item.parent.documentName !== "Actor") return;
+  if (_isPurgeItem(item)) return;
 
   const actor = item.parent;
+  if (!_appliesTo(actor)) return;
+
   const relevantTypes = ["class", "subclass", "spell", "feat", "race", "background", "equipment", "consumable"];
   if (!relevantTypes.includes(item.type)) return;
 
@@ -654,6 +839,21 @@ async function _cleanupTestCharacters() {
   }
 }
 
+/**
+ * Remove cópias duplicadas legadas de "Ação: Purgar a Malha" nos atores do mundo.
+ */
+async function _deduplicateWorldPurgeFeats() {
+  if (!game.user.isGM) return;
+  for (const actor of game.actors) {
+    const feats = actor.items.filter((i) => i.type === "feat" && _isPurgeItem(i));
+    if (feats.length > 1) {
+      const duplicateIds = feats.slice(1).map((i) => i.id);
+      await actor.deleteEmbeddedDocuments("Item", duplicateIds);
+      console.log(`${MODULE_ID} | Removidas ${duplicateIds.length} cópia(s) duplicada(s) de Purgar a Malha em "${actor.name}".`);
+    }
+  }
+}
+
 // ─────────────────────────────────────────────────────────────────
 // UI / UX: Prévia de Risco da Malha no Diálogo de Conjuração
 // ─────────────────────────────────────────────────────────────────
@@ -697,27 +897,76 @@ Hooks.on("renderActivityUsageDialog", (dialog, html) => {
   const slotSelect = html.querySelector('select[name="spell.slot"]');
   let selectedLevel = baseSpellLevel;
 
+  const restrictByClass = game.settings.get(MODULE_ID, "restrictSpellLevelByClass");
+  const upperBound = restrictByClass
+    ? Math.max(baseSpellLevel, _getMaxAllowedSpellLevel(actor, item))
+    : 9;
+
+  const _getOptionLevel = (optValue) => {
+    const m = /^spell(\d+)$/.exec(optValue || "");
+    if (m) return parseInt(m[1], 10);
+    if (optValue === "pact") return actor.system?.spells?.pact?.level || 0;
+    return 0;
+  };
+
   if (slotSelect) {
-    const validOptions = Array.from(slotSelect.options).filter((o) => !o.disabled && o.value);
-    if (validOptions.length === 0) {
-      // Cria opções do nível base até o 9º nível caso o dnd5e não tenha opções válidas
-      slotSelect.innerHTML = "";
-      for (let lvl = baseSpellLevel; lvl <= 9; lvl++) {
-        const opt = document.createElement("option");
-        opt.value = `spell${lvl}`;
-        opt.textContent = `${lvl}º Nível`;
-        if (lvl === baseSpellLevel) opt.selected = true;
-        slotSelect.appendChild(opt);
-      }
-    } else {
-      // Reabilita as opções caso o sistema as tenha desabilitado por 0 slots
-      for (const opt of slotSelect.options) {
-        opt.disabled = false;
+    const prevValue = slotSelect.value;
+    const existingByValue = new Map();
+    for (const opt of Array.from(slotSelect.options)) {
+      if (!opt.value) continue;
+      const optLevel = _getOptionLevel(opt.value);
+      if (!restrictByClass || optLevel <= upperBound) {
+        existingByValue.set(opt.value, opt);
       }
     }
 
-    const match = /^spell(\d+)$/.exec(slotSelect.value);
-    if (match) selectedLevel = parseInt(match[1], 10);
+    if (bypass) {
+      slotSelect.innerHTML = "";
+      for (let lvl = baseSpellLevel; lvl <= upperBound; lvl++) {
+        const val = `spell${lvl}`;
+        const existingOpt = existingByValue.get(val);
+        if (existingOpt) {
+          existingOpt.disabled = false;
+          slotSelect.appendChild(existingOpt);
+        } else {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = game.i18n.format("malha-arcana.dialog.spellLevelOption", { level: lvl });
+          slotSelect.appendChild(opt);
+        }
+      }
+
+      const pactOpt = existingByValue.get("pact");
+      const pactLevel = actor.system?.spells?.pact?.level || 0;
+      if (pactOpt && pactLevel >= baseSpellLevel && (!restrictByClass || pactLevel <= upperBound)) {
+        pactOpt.disabled = false;
+        slotSelect.appendChild(pactOpt);
+      }
+    } else if (restrictByClass) {
+      for (const opt of Array.from(slotSelect.options)) {
+        if (!opt.value) continue;
+        const optLevel = _getOptionLevel(opt.value);
+        if (optLevel > upperBound) {
+          opt.remove();
+        }
+      }
+    }
+
+    const availableValues = Array.from(slotSelect.options).map((o) => o.value);
+    if (prevValue && availableValues.includes(prevValue)) {
+      slotSelect.value = prevValue;
+    } else if (availableValues.includes(`spell${baseSpellLevel}`)) {
+      slotSelect.value = `spell${baseSpellLevel}`;
+    } else if (slotSelect.options.length > 0) {
+      slotSelect.selectedIndex = 0;
+    }
+
+    if (dialog.usageConfig?.spell && slotSelect.value) {
+      dialog.usageConfig.spell.slot = slotSelect.value;
+    }
+
+    const resolvedOptLevel = _getOptionLevel(slotSelect.value);
+    if (resolvedOptLevel > 0) selectedLevel = resolvedOptLevel;
   }
 
   const dc = 10 + selectedLevel;

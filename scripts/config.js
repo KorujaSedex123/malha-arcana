@@ -141,6 +141,16 @@ export class MalhaArcanaConfig {
       default: true,
     });
 
+    // Restrict spell casting / upcast level by class progression
+    game.settings.register(MODULE_ID, "restrictSpellLevelByClass", {
+      name: game.i18n.localize("malha-arcana.settings.restrictSpellLevelByClass.name"),
+      hint: game.i18n.localize("malha-arcana.settings.restrictSpellLevelByClass.hint"),
+      scope: "world",
+      config: true,
+      type: Boolean,
+      default: true,
+    });
+
     // Auto-apply Active Effects on Ruptura
     game.settings.register(MODULE_ID, "autoApplyActiveEffects", {
       name: game.i18n.localize("malha-arcana.settings.autoApplyActiveEffects.name"),

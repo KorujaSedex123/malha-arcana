@@ -31,6 +31,8 @@
 
   "malha-arcana.settings.disableSpellSlots.name": "Substituir Espaços de Magia (Malha Arcana)",
   "malha-arcana.settings.disableSpellSlots.hint": "Impede o consumo de espaços de magia ao conjurar, tornando a magia 100% dependente do teste da Malha.",
+  "malha-arcana.settings.restrictSpellLevelByClass.name": "Bloquear Nível de Magia pela Classe",
+  "malha-arcana.settings.restrictSpellLevelByClass.hint": "Se ativado, conjuradores só podem conjurar ou fazer upcast de magias até o maior círculo de magia desbloqueado pelo seu nível de classe (igual aos espaços de magia do D&D 5e).",
   "malha-arcana.settings.customRupturaTable.name": "Tabela de Ruptura Customizada",
   "malha-arcana.settings.customRupturaTable.hint": "Nome ou UUID da RollTable a ser rolada em vez da tabela padrão.",
 
@@ -70,6 +72,9 @@
   "malha-arcana.dialog.dcFormula": "{dc} (10 + Nível {level})",
   "malha-arcana.dialog.resultCorruption": "Corrupção resultante:",
   "malha-arcana.dialog.ruptureRisk": "Risco de Ruptura Cósmica:",
+  "malha-arcana.dialog.spellLevelOption": "{level}º Nível",
+  "malha-arcana.dialog.levelBlocked": "{name} ainda não desbloqueou magias de {level}º nível (máximo atual: {max}º nível).",
+  "malha-arcana.dialog.noLevelUnlocked": "{name} não possui círculos de magia desbloqueados pela classe para conjurar {spell} ({level}º nível).",
 
   "malha-arcana.rest.shortRest": "Descanso Curto",
   "malha-arcana.rest.longRest": "Descanso Longo",

@@ -31,6 +31,8 @@
 
   "malha-arcana.settings.disableSpellSlots.name": "Replace Spell Slots (Arcane Weave)",
   "malha-arcana.settings.disableSpellSlots.hint": "Prevents spell slot consumption when casting, making magic 100% dependent on the Weave check.",
+  "malha-arcana.settings.restrictSpellLevelByClass.name": "Restrict Spell Level by Class",
+  "malha-arcana.settings.restrictSpellLevelByClass.hint": "If enabled, spellcasters can only cast or upcast spells up to the highest spell level unlocked by their class progression (matching D&D 5e spell slots).",
   "malha-arcana.settings.customRupturaTable.name": "Custom Rupture Table",
   "malha-arcana.settings.customRupturaTable.hint": "Name or UUID of the RollTable to roll instead of the default table.",
 
@@ -70,6 +72,9 @@
   "malha-arcana.dialog.dcFormula": "{dc} (10 + Level {level})",
   "malha-arcana.dialog.resultCorruption": "Resulting Corruption:",
   "malha-arcana.dialog.ruptureRisk": "Cosmic Rupture Risk:",
+  "malha-arcana.dialog.spellLevelOption": "Level {level}",
+  "malha-arcana.dialog.levelBlocked": "{name} has not unlocked level {level} spells yet (current max: level {max}).",
+  "malha-arcana.dialog.noLevelUnlocked": "{name} has no spell levels unlocked by class progression to cast {spell} (level {level}).",
 
   "malha-arcana.rest.shortRest": "Short Rest",
   "malha-arcana.rest.longRest": "Long Rest",

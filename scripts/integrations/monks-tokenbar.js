@@ -53,7 +53,8 @@ export function isSpellcaster(actor) {
 
   // 5. Se já possui pontos de Corrupção acumulados ou feat de purga
   if (CorruptionTracker.getCorruption(actor) > 1) return true;
-  if (actor.items?.some((i) => i.type === "feat" && (i.name === "Ação: Purgar a Malha" || i.name === "Purgar a Malha"))) {
+  const purgeNames = ["Ação: Purgar a Malha", "Purgar a Malha", "Action: Purge the Weave", "Purge the Weave"];
+  if (actor.items?.some((i) => i.type === "feat" && (i.flags?.[MODULE_ID]?.isPurgeFeat === true || purgeNames.includes(i.name)))) {
     return true;
   }
 
